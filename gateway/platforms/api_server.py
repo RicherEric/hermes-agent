@@ -3513,13 +3513,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         usage = {"input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                  "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                  "total_tokens": getattr(agent, "session_total_tokens", 0) or 0}
-        # Effective session id lets callers track compression-triggered rotations.
-        # (#16938)
+        from gateway.session_usage import turn_context_usage
+        usage.update(turn_context_usage(agent, result.get("messages") if isinstance(result, dict) else None))
+        # Effective session id lets callers track compression-triggered rotations (#16938).
         _eff_sid = getattr(agent, "session_id", session_id)
         if isinstance(_eff_sid, str) and _eff_sid:
             result["session_id"] = _eff_sid
-        # _compressed tells _build_response_conversation_history to store the compacted
-        # transcript as-is (rotation changes session_id; in-place compaction sets a flag).
+        # _compressed: _build_response_conversation_history stores the compacted transcript as-is.
         _session_rotated = isinstance(_eff_sid, str) and isinstance(session_id, str) and _eff_sid != session_id
         if getattr(agent, "_last_compaction_in_place", False) or _session_rotated:
             result["_compressed"] = True

@@ -1257,6 +1257,9 @@ class OpenAICompatRoutesMixin:
                 finish_chunk["hermes"] = _hermes_extras(
                     completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
                     budget_exhausted=budget_exhausted)
+            if self._tool_progress_events and isinstance(usage.get("context"), dict):
+                # Occupancy for a context gauge: ``usage.prompt_tokens`` is spend, not window fill.
+                await response.write(_sse_frame(usage["context"], event="hermes.context"))
             await response.write(_sse_frame(finish_chunk))
             await response.write(b"data: [DONE]\n\n")
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):

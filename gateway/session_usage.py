@@ -11,7 +11,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import logging
 import time
+
+logger = logging.getLogger(__name__)
 
 _COUNTERS = (("input_tokens", "session_input_tokens"), ("output_tokens", "session_output_tokens"),
              ("cache_read_tokens", "session_cache_read_tokens"),
@@ -255,6 +258,32 @@ def tui_usage(stats: dict) -> dict:
     if isinstance(stats.get("prompt_cache_warm_until"), (int, float)):
         usage["cache_warm_until"] = stats["prompt_cache_warm_until"]
     return usage
+
+
+def turn_context_usage(agent, messages=None) -> dict:
+    """The context window at the end of an API turn (``event: hermes.context`` on a Chat Completions
+    stream): Desktop's gauge figures (``compute_session_context_breakdown``) for a client that only
+    sees the OpenAI wire, whose ``usage.prompt_tokens`` is the turn's spend across every API call,
+    not occupancy. ``{"context": {...}}`` to merge into the turn's usage, or ``{}`` (an absent figure is
+    omitted, never sent empty) until a sized compressor exists or when the breakdown cannot be built;
+    the turn never depends on it."""
+    compressor = getattr(agent, "context_compressor", None)
+    length = getattr(compressor, "context_length", None)
+    if not isinstance(length, int) or length <= 0:
+        return {}
+    if not isinstance(messages, list):
+        messages = getattr(agent, "_session_messages", None)
+    try:
+        from agent.context_breakdown import compute_session_context_breakdown
+        breakdown = compute_session_context_breakdown(agent, messages if isinstance(messages, list) else [])
+    except Exception:
+        logger.debug("turn context breakdown unavailable", exc_info=True)
+        return {}
+    count = getattr(compressor, "compression_count", 0)
+    return {"context": {"used": int(breakdown["context_used"]), "max": int(breakdown["context_max"]),
+            "percent": int(breakdown["context_percent"]), "estimated": bool(breakdown["context_estimated"]),
+            "compressions": count if isinstance(count, int) else 0,
+            "categories": [{"id": c["id"], "tokens": int(c["tokens"])} for c in breakdown["categories"]]}}
 
 
 def usage_frame(stats: dict) -> dict:

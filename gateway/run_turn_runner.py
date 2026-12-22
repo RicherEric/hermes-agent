@@ -225,6 +225,15 @@ def _resolution_failure_identity(exc: Exception, policy, runner) -> dict[str, st
     return {k: v for k, v in (("provider", provider), ("model", policy_model)) if v}
 
 
+def _attach_api_turn_context(agent, result, captured):
+    """An API-server turn's usage carries the context window (``hermes.context``, as main's
+    ``_finish_turn_result``); other platforms never read it, so they never pay for the breakdown."""
+    from gateway.session_api_turn import api_execution
+    if api_execution.get() is not None:
+        from gateway.session_usage import turn_context_usage
+        captured['usage'].update(turn_context_usage(agent, result.get('messages') if isinstance(result, dict) else None))
+
+
 def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, str, bool]:
     """``(chat text, failure_reason, retryable)`` for a model/credential resolution failure before the turn."""
     from agent.error_classifier import FailoverReason
@@ -1324,6 +1333,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 outgoing = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
                 captured['usage'] = {'input_tokens': incoming, 'output_tokens': outgoing,
                                      'total_tokens': incoming + outgoing}
+                _attach_api_turn_context(agent, result, captured)
                 _settle_api_runtime_lock(agent, result, captured)
             return result
         finally:

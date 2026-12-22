@@ -219,6 +219,14 @@ All SSE streams (Chat Completions, Responses, `/api/sessions/{id}/chat/stream`, 
 - **Chat Completions**: Hermes emits `event: hermes.tool.progress` for tool-start visibility without polluting persisted assistant text. Strict OpenAI clients that choke on named SSE events can turn these frames off with `gateway.platforms.api_server.tool_progress_events: false` (default `true`); content chunks are unaffected. The opt-out applies only to Chat Completions — `/v1/runs/{id}/events` always emits tool events, which is what the `tool_progress_events` feature in `/v1/capabilities` describes.
 - **Responses**: Hermes emits spec-native `function_call` and `function_call_output` output items during the SSE stream, so clients can render structured tool UI in real time.
 
+**Context window in streams** (Chat Completions): right before the final chunk, Hermes emits one `event: hermes.context` frame describing the context window the turn left behind. Use it to draw a context gauge: `usage.prompt_tokens` is the turn's spend summed over every model call, not how full the window is. The frame is `{"used", "max", "percent", "estimated", "compressions", "categories": [{"id", "tokens"}]}`:
+- `used` and `max` are tokens.
+- `estimated` is `true` when `used` is partly a local estimate rather than the provider's count.
+- `compressions` counts this conversation's context compactions.
+- `categories` gives per-category estimates: `system_prompt`, `tool_definitions`, `rules`, `skills`, `mcp`, `subagent_definitions`, `memory` and `conversation`, each listed only when non-zero (`conversation` always).
+
+The frame is absent until the model's window size is known. `tool_progress_events: false` also turns it off.
+
 **Model reasoning** (emitted only when the model actually produces reasoning and the resolved `reasoning` config allows it; the input-side opt-out is `model_options.reasoning.enabled: false`):
 - **Chat Completions**: reasoning deltas arrive as `choices[0].delta.reasoning_content` chunks (the DeepSeek-style field Open WebUI, opencode and the Vercel AI SDK render as a thinking block); answer text stays in `delta.content`.
 - **Responses**: each thinking burst is a spec-native `reasoning` output item — `response.output_item.added` (`item.type: "reasoning"`), `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` … `response.reasoning_summary_text.done`, `response.reasoning_summary_part.done`, `response.output_item.done` — closed before the next message or `function_call` item opens, and echoed in the `response.completed` output as `{"id": "rs_…", "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": "…"}]}`. `sequence_number` stays monotonic across reasoning, text and tool events.
