@@ -147,6 +147,15 @@ def _response_status(result):
     return 'completed'
 
 
+def _context_frame(usage: Any, named_events: bool) -> bytes:
+    """The ``hermes.context`` frame ahead of the final chunk (occupancy for a context gauge:
+    ``usage.prompt_tokens`` is the turn's spend, not window fill), or ``b""`` when the window is
+    unknown or the client opted out of named events (``tool_progress_events: false``)."""
+    from gateway.platforms.api_server import _sse_frame
+    context = usage.get("context") if isinstance(usage, dict) else None
+    return _sse_frame(context, event="hermes.context") if named_events and isinstance(context, dict) else b""
+
+
 def _hermes_extras(completed, is_partial, is_failed, err_msg, finish_reason: str, *,
                    budget_exhausted: bool = False) -> dict[str, Any]:
     error_code = ("iteration_budget_exhausted" if budget_exhausted and finish_reason == "length"
@@ -786,6 +795,8 @@ def _parse_conversation_history(raw_history: Any) -> tuple:
 class OpenAICompatRoutesMixin:
     """/v1/chat/completions and /v1/responses handlers + SSE writers."""
 
+    _tool_progress_events: bool  # set by APIServerAdapter.__init__ (``tool_progress_events``)
+
     def _select_request_route(
         self, body: dict[str, Any], *, session_id, gateway_session_key, model_alias) -> tuple:
         """Resolve the model_routes alias + per-request overrides ->
@@ -1257,10 +1268,7 @@ class OpenAICompatRoutesMixin:
                 finish_chunk["hermes"] = _hermes_extras(
                     completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
                     budget_exhausted=budget_exhausted)
-            if self._tool_progress_events and isinstance(usage.get("context"), dict):
-                # Occupancy for a context gauge: ``usage.prompt_tokens`` is spend, not window fill.
-                await response.write(_sse_frame(usage["context"], event="hermes.context"))
-            await response.write(_sse_frame(finish_chunk))
+            await response.write(_context_frame(usage, self._tool_progress_events) + _sse_frame(finish_chunk))
             await response.write(b"data: [DONE]\n\n")
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
             await _abandon_agent_task(agent_ref, agent_task, "SSE client disconnected")
