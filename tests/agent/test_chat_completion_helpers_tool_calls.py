@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+from agent.chat_completion_helpers_relay import RelayChatAccumulator
 from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
 
 
@@ -92,3 +93,162 @@ def test_ambiguous_indexless_fragments_keep_the_index_zero_fallback():
         for index, call_id, args in ((3, "duplicate", "{}"), (0, "duplicate", "{"), (None, tail_id, "}")):
             acc.feed(SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(arguments=args)))
         assert [entry["function"]["arguments"] for entry in acc.materialize().values()] == ["{}", "{}"]
+
+
+def _run_both_consumers(rows):
+    acc = _ToolCallAccumulator()
+    relay = RelayChatAccumulator()
+    for index, call_id, name, args in rows:
+        acc.feed(SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=args)))
+        tc = {"id": call_id, "function": {"arguments": args}}
+        if index is not None:
+            tc["index"] = index
+        if name:
+            tc["function"]["name"] = name
+        relay.observe({"choices": [{"delta": {"tool_calls": [tc]}}]})
+    chat_out = [(e["id"], e["function"]["name"], e["function"]["arguments"]) for _, e in sorted(acc.materialize().items())]
+    relay_out = [
+        (e["id"], e["function"]["name"], e["function"]["arguments"])
+        for e in relay.finalize()["choices"][0]["message"]["tool_calls"]
+    ]
+    assert chat_out == relay_out
+    return chat_out
+
+
+def test_fresh_id_only_header_does_not_overwrite_nonzero_slot():
+    # A fresh ID-only header (no arguments) must never overwrite a completed, zero-arg, or
+    # interleaved open nonzero slot, while open-argument fragments still continue the slot.
+    assert _run_both_consumers([
+        (4, "a", "read_file", '{"path":"notes"}'),
+        (None, "b", None, ""),
+        (None, "b", "terminal", '{"command":"ls"}'),
+    ]) == [
+        ("b", "terminal", '{"command":"ls"}'),
+        ("a", "read_file", '{"path":"notes"}'),
+    ]
+    assert _run_both_consumers([
+        (4, "a", "get_time", ""),
+        (None, "b", None, ""),
+        (None, "b", "list", "{}"),
+    ]) == [
+        ("b", "list", "{}"),
+        ("a", "get_time", ""),
+    ]
+    # Interleaved open nonzero call with same-name and different-name fresh ID-only headers.
+    assert _run_both_consumers([
+        (4, "a", "terminal", '{"command":"'),
+        (None, "b", None, ""),
+        (None, "b", "terminal", '{"command":"ls"}'),
+        (4, None, None, 'pwd"}'),
+    ]) == [
+        ("b", "terminal", '{"command":"ls"}'),
+        ("a", "terminal", '{"command":"pwd"}'),
+    ]
+    assert _run_both_consumers([
+        (4, "a", "read_file", '{"path":"'),
+        (None, "b", None, ""),
+        (None, "b", "terminal", '{"command":"ls"}'),
+        (4, None, None, 'notes"}'),
+    ]) == [
+        ("b", "terminal", '{"command":"ls"}'),
+        ("a", "read_file", '{"path":"notes"}'),
+    ]
+    # Fresh same-name indexless call before nonzero call's arguments begin must stay separate.
+    assert _run_both_consumers([
+        (4, "a", "terminal", ""),
+        (None, "b", "terminal", '{"command":"ls"}'),
+        (4, None, None, '{"command":"pwd"}'),
+    ]) == [
+        ("b", "terminal", '{"command":"ls"}'),
+        ("a", "terminal", '{"command":"pwd"}'),
+    ]
+    # Fresh unnamed args before a nonzero call's arguments begin (with late name) must stay separate.
+    assert _run_both_consumers([
+        (4, "a", "terminal", ""),
+        (None, "b", None, '{"path":"notes"}'),
+        (None, "b", "read_file", ""),
+        (4, None, None, '{"command":"pwd"}'),
+    ]) == [
+        ("b", "read_file", '{"path":"notes"}'),
+        ("a", "terminal", '{"command":"pwd"}'),
+    ]
+    # Fresh unnamed complete JSON object against an open nonzero call must stay separate.
+    assert _run_both_consumers([
+        (4, "a", "terminal", "{"),
+        (None, "b", None, '{"path":"notes"}'),
+        (None, "b", "read_file", ""),
+        (4, None, None, '"command":"pwd"}'),
+    ]) == [
+        ("b", "read_file", '{"path":"notes"}'),
+        ("a", "terminal", '{"command":"pwd"}'),
+    ]
+    # Anonymous arguments after a completed nonzero call must not append to the closed call.
+    assert _run_both_consumers([
+        (4, "a", "terminal", '{"command":"ls"}'),
+        (None, None, None, '{"path":"notes"}'),
+        (None, None, "read_file", ""),
+    ]) == [
+        ("", "read_file", '{"path":"notes"}'),
+        ("a", "terminal", '{"command":"ls"}'),
+    ]
+    # Open-fragment controls (same ID and rotating fresh ID carrying actual argument bytes).
+    assert _run_both_consumers([
+        (4, "a", "read_file", '{"pa'),
+        (None, "a", None, 'th":"notes"}'),
+    ]) == [
+        ("a", "read_file", '{"path":"notes"}'),
+    ]
+    assert _run_both_consumers([
+        (4, "a", "read_file", '{"pa'),
+        (None, "fresh", None, 'th":"notes"}'),
+    ]) == [
+        ("fresh", "read_file", '{"path":"notes"}'),
+    ]
+
+
+def test_repeated_indexless_id_after_completed_call_starts_new_call():
+    assert _run_both_consumers([
+        (None, "a", "terminal", '{"command": "ls"}'),
+        (None, "b", "terminal", '{"command": "pwd"}'),
+        (None, "a", "terminal", '{"command": "id"}'),
+    ]) == [
+        ("a", "terminal", '{"command": "ls"}'),
+        ("b", "terminal", '{"command": "pwd"}'),
+        ("a", "terminal", '{"command": "id"}'),
+    ]
+    # A rejected historical ID match must not fall through into an unrelated open nonzero slot.
+    assert _run_both_consumers([
+        (4, "a", "terminal", '{"command":"ls"}'),
+        (4, "b", "terminal", '{"command":"'),
+        (None, "a", "terminal", '{"command":"id"}'),
+        (4, None, None, 'pwd"}'),
+    ]) == [
+        ("a", "terminal", '{"command":"id"}'),
+        ("a", "terminal", '{"command":"ls"}'),
+        ("b", "terminal", '{"command":"pwd"}'),
+    ]
+    # An unidentified open nonzero call must not absorb a fresh ID-only header.
+    assert _run_both_consumers([
+        (4, None, "terminal", '{"command":"'),
+        (None, "b", None, ""),
+        (None, "b", "terminal", '{"command":"ls"}'),
+        (4, None, None, 'pwd"}'),
+    ]) == [
+        ("b", "terminal", '{"command":"ls"}'),
+        ("", "terminal", '{"command":"pwd"}'),
+    ]
+    # Duplicate historical IDs on a reused nonzero index must not fall through into an unrelated open slot.
+    assert _run_both_consumers([
+        (4, "a", "read_file", '{"path":"'),
+        (4, "b", "get_time", "{}"),
+        (4, "a", "read_file", "{}"),
+        (4, "c", "terminal", '{"command":"'),
+        (None, "a", None, "notes"),
+        (4, None, None, 'pwd"}'),
+    ]) == [
+        ("a", "", "notes"),
+        ("a", "read_file", '{"path":"'),
+        ("b", "get_time", "{}"),
+        ("a", "read_file", "{}"),
+        ("c", "terminal", '{"command":"pwd"}'),
+    ]
