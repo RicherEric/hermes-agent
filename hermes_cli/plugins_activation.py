@@ -185,9 +185,26 @@ def activate_plugin_now(name: str, *, in_process: bool = True) -> dict[str, Any]
     if reloaded and (answer or {}).get("platforms_restarted"):
         # The gateway rebuilt these adapters from the plugin's new code: no restart is owed for them.
         result["platforms_restarted"] = list((answer or {})["platforms_restarted"])
+    if reloaded:
+        result["activation"] = _with_gateway_dashboard_apis(activation, name, (answer or {}).get("dashboard_apis") or {})
     if backend and backend.get("error"):
         result["backend_error"] = backend["error"]
     return result
+
+
+def _with_gateway_dashboard_apis(activation: Optional[dict[str, Any]], name: str,
+                                 remount: dict[str, list[str]]) -> Optional[dict[str, Any]]:
+    """``activation`` plus what the gateway's own dashboard app remounted or could not load."""
+    remounted, failed = remount.get("remounted"), remount.get("failed")
+    if not remounted and not failed:
+        return activation
+    merged = {**(activation or {"name": name, "key": name})}
+    if remounted:
+        live = merged.get("live_now") or {}
+        merged["live_now"] = {**live, "dashboard_apis": sorted({*live.get("dashboard_apis", ()), *remounted})}
+    if failed:
+        merged["dashboard_api_failed"] = sorted({*merged.get("dashboard_api_failed", ()), *failed})
+    return merged
 
 
 def reload_running_gateway() -> Optional[dict[str, Any]]:
@@ -265,7 +282,7 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
     except Exception:
         logger.debug("in-process plugin reload after change to %r failed", name, exc_info=True)
         return None, True
-    remount = _remount_dashboard_apis()
+    remount = remount_dashboard_apis()
     if activation is None:
         return blocked, failed
     servers = connect_plugin_mcp(activation, portable)
@@ -288,7 +305,7 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
     return activation, False
 
 
-def _remount_dashboard_apis() -> dict[str, list[str]]:
+def remount_dashboard_apis() -> dict[str, list[str]]:
     """In the process hosting the dashboard app: remount the ``/api/plugins/<name>/`` routes of every
     plugin whose dashboard code changed (the plugin just updated), so they serve the new version now.
     ``{"remounted": [names], "failed": [names]}``; empty lists anywhere else. Never raises."""
@@ -418,8 +435,10 @@ def activation_hint(result: dict[str, Any]) -> str:
         parts.append("deferred: " + ", ".join(labels.get(k, k) for k in sorted(deferred)))
     if restarted := result.get("platforms_restarted"):
         parts.append("platform adapters restarted on the new version: " + ", ".join(restarted))
+    if apis := live.get("dashboard_apis"):
+        parts.append("dashboard API now serving the new version: " + ", ".join(apis))
     if not parts:
-        if result.get("backend_error"):
+        if result.get("backend_error") or failed:
             return "\n".join([*lines, "Gateway reloaded plugins."])
         return "\n".join([*lines, "Gateway reloaded plugins; nothing of this plugin needs a session or restart."])
     return "\n".join([*lines, "Gateway reloaded plugins — " + "; ".join(parts) + "."])

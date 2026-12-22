@@ -10,10 +10,13 @@ endpoint ``hermes plugins update`` calls from another process.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -215,6 +218,61 @@ def test_an_updated_plugin_serves_its_new_dashboard_api_without_a_restart(backen
         assert result["platforms_restarted"] == ["push"], result
 
 
+@pytest.mark.parametrize("extra, served", [("", "v2"), ("\nraise RuntimeError('broken update')\n", "v1")])
+def test_a_cli_update_reaches_the_dashboard_api_the_gateway_hosts(backend, monkeypatch, extra, served):
+    """No ``hermes serve`` runs: the gateway hosts the dashboard app, so its ``reload-plugins`` verb is
+    the only thing ``hermes plugins install --force`` / ``update`` in a terminal reaches."""
+    from gateway.run_plugin_rewire import reload_plugins_verb
+    from tui_gateway.contracts.tools_mcp_plugins import PluginActivation
+
+    client, home = backend
+    _write_connector(home, "v2", extra)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    verb = reload_plugins_verb(SimpleNamespace(adapters={}), loop)  # the gateway's real verb
+    monkeypatch.setattr("gateway.control_socket.reload_gateway_plugins", lambda *_args, **_kwargs: verb())
+    monkeypatch.setattr(plugins_activation, "notify_serve_backend", lambda name, home: None)
+    try:
+        result = plugins_activation.activate_plugin_now("connector", in_process=False)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=10)
+        loop.close()
+
+    assert client.get("/api/plugins/connector/push/version").json() == {"version": served}
+    assert client.get("/api/plugins/steady/count").json() == {"calls": 2}  # not updated: state kept
+    hint = plugins_activation.activation_hint(result)
+    assert ("previous version keeps serving" in hint) is bool(extra), hint
+    assert "nothing of this plugin needs" not in hint
+    PluginActivation.model_validate(result["activation"])
+
+
+def test_an_update_to_code_beside_the_dashboard_directory_is_served(backend):
+    """``plugin_api.py`` is unchanged and imports a package at the plugin's root through ``sys.path``."""
+    client, home = backend
+    api = ("import sys\nfrom pathlib import Path\nfrom fastapi import APIRouter\n"
+           "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\nimport rootpkg_probe\n"
+           "router = APIRouter()\n\n\n@router.get('/v')\nasync def v():\n    return rootpkg_probe.VERSION\n")
+    path = list(sys.path)
+    try:
+        helper = _write_plugin(home, "rooted", {"plugin_api.py": api}) / "rootpkg_probe.py"
+        helper.write_text("VERSION = 'v1'\n", encoding="utf-8")
+        _enable("connector", "steady", "rooted")
+        assert client.get("/api/plugins/rooted/v").json() == "v1"
+        helper.write_text("VERSION = 'v2'\n", encoding="utf-8")
+        shutil.rmtree(helper.parent / "__pycache__", ignore_errors=True)
+
+        response = client.post(ACTIVATE, json={"name": "rooted", "home": str(home)})
+
+        assert response.json()["activation"]["live_now"]["dashboard_apis"] == ["rooted"], response.text
+        assert client.get("/api/plugins/rooted/v").json() == "v2"
+    finally:
+        sys.path[:] = path
+        for name in ("rootpkg_probe", "hermes_dashboard_plugin_rooted"):
+            sys.modules.pop(name, None)
+
+
 def test_no_gateway_answering_still_asks_for_a_restart(backend, monkeypatch):
     client, home = backend
     monkeypatch.setattr(plugins_activation, "reload_running_gateway", lambda: None)
@@ -387,7 +445,7 @@ def test_a_secondary_profiles_updated_copy_is_served_by_its_next_request(daemon,
 
 
 def test_the_secondary_forwarder_sends_its_copys_revision(daemon, monkeypatch):
-    from hermes_cli.plugins_revision import source_digest
+    from hermes_cli.web_server_plugin_remount import api_revision
 
     sent = []
 
@@ -403,7 +461,7 @@ def test_the_secondary_forwarder_sends_its_copys_revision(daemon, monkeypatch):
     _write_connector(daemon.beta, "v2")
     assert daemon.client.get(_VERSION, headers=daemon.beta_ticket()).status_code == 200
     first, second = sent
-    assert first and second == source_digest(dashboard) and first != second
+    assert first and second == api_revision(dashboard) and first != second
 
 
 def _host_api(tmp_path, name):

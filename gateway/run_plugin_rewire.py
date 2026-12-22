@@ -123,15 +123,17 @@ def reload_plugins_verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Callabl
     installed/enabled by another process (CLI, Desktop, ``plugins.manage``) loads now; the loaded event
     then re-wires that profile's adapters. Only the gateway home and served profile homes are accepted.
     A platform plugin whose code changed on disk (an update) has its adapter rebuilt from the reloaded
-    module before the answer goes out (:func:`_settle_platforms`).
-    Answer: ``{"reloaded", "home", "plugins", "activations", "adapters_rewired", "platforms_restarted",
-    "platforms_pending"}``. Runs on the socket executor thread (discovery is blocking); the count is read
+    module before the answer goes out (:func:`_settle_platforms`), and its dashboard API routes, which
+    this process serves to Desktop and the Webapp, are remounted from the new code.
+    Answer: ``{"reloaded", "home", "plugins", "activations", "dashboard_apis", "adapters_rewired",
+    "platforms_restarted", "platforms_pending"}``. Runs on the socket executor thread (discovery is blocking); the count is read
     on the loop AFTER the re-wire callback (FIFO), so a truthful "active now" reaches the caller."""
 
     def _handler(params: Optional[dict] = None) -> dict:
         from hermes_constants import get_hermes_home, hermes_home_key
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
-        from hermes_cli.plugins_activation import activation_summaries, dependency_blocked_summaries
+        from hermes_cli.plugins_activation import (
+            activation_summaries, dependency_blocked_summaries, remount_dashboard_apis)
         from gateway.run import _profile_runtime_scope
         params = params or {}
         gateway_home = Path(get_hermes_home())
@@ -157,7 +159,7 @@ def reload_plugins_verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Callabl
             activations = activation_summaries(manager) + dependency_blocked_summaries(manager)
         _reconcile_plugin_mcp_servers(runner, requested)
         return {"reloaded": True, "home": str(requested), "plugins": names, "activations": activations,
-                **_settle_platforms(runner, loop, profile_name, before)}
+                "dashboard_apis": remount_dashboard_apis(), **_settle_platforms(runner, loop, profile_name, before)}
 
     return _handler
 
