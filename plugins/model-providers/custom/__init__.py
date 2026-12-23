@@ -27,6 +27,17 @@ def _looks_like_ollama_endpoint(base_url: str | None) -> bool:
     return bool(host) and (host == "ollama.com" or host.endswith(".ollama.com") or "ollama" in host.split("."))
 
 
+def _templates_gate_thinking(base_url: str | None) -> bool:
+    """llama.cpp / vLLM: the chat template, not ``reasoning_effort``, switches thinking on. A server
+    started with thinking off (llama.cpp ``--reasoning off``, a ``chat_template_kwargs`` default)
+    passes the effort through as a template variable next to ``enable_thinking=false``, and Qwen-style
+    templates raise on that pair ("Conflicting thinking settings"), so every reasoning turn 500s.
+    Both servers take ``chat_template_kwargs``; hosted OpenAI-compatible APIs may reject it, hence
+    only a detected local server (``detect_local_server_type``: cached, no probe for hosted URLs)."""
+    from agent.model_metadata import detect_local_server_type
+    return bool(base_url) and detect_local_server_type(str(base_url)) in ("llamacpp", "vllm")
+
+
 def _always_thinks(model: str | None) -> bool:
     """Models that reject ``reasoning_effort: "none"`` (MiniMax-M4 / M3.1-Flash via any OpenAI-compatible host)."""
     return str(model or "").strip().lower().rsplit("/", 1)[-1] in {"minimax-m4", "minimax-m3.1-flash"}
@@ -72,7 +83,8 @@ class CustomProfile(ProviderProfile):
         # omit so the server default applies (auxiliary calls without an effort, and
         # the main loop after the route rejected the reasoning field — an unset main
         # effort arrives here already filled by default_reasoning_config). Never emit
-        # think=True (Ollama-only flag).
+        # think=True (Ollama-only flag). On a detected llama.cpp / vLLM server an effort also
+        # sends chat_template_kwargs.enable_thinking=true (_templates_gate_thinking).
         if reasoning_config and isinstance(reasoning_config, dict):
             effort = (reasoning_config.get("effort") or "").strip().lower()
             if effort == "none" or reasoning_config.get("enabled", True) is False:
@@ -86,6 +98,8 @@ class CustomProfile(ProviderProfile):
                 top_level["reasoning_effort"] = "default"
             elif effort:
                 top_level["reasoning_effort"] = clamp_effort(effort, OPENAI_COMPAT_WIRE_EFFORTS)
+                if _templates_gate_thinking(ctx.get("base_url")):
+                    extra_body["chat_template_kwargs"] = {"enable_thinking": True}
         return extra_body, top_level
 
     def fetch_models(
